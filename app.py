@@ -277,16 +277,17 @@ def load_modules() -> list[dict]:
 # الهيدر العلوي وشريط التنقل (لا يظهر محتوى أي قسم حتى يضغط المستخدم عليه)
 # ==============================================================================
 st.session_state.setdefault("active_sec", "none")
+st.session_state.setdefault("selected_cours_mod", "")
 
 if current_user().get("logged_in"):
     badge_txt = "👑 حساب الملك" if is_owner() else "👤 حساب الطالب"
     st.caption(badge_txt)
 
-st.markdown("<h1 style='text-align:center;'>Rafiq · S5 · Physique</h1>", unsafe_allow_html=True)
+st.markdown("<h1 style='text-align:center;'>📚 Rafiq · S5 · Physique</h1>", unsafe_allow_html=True)
 
-top_l, top_r = st.columns([1, 1])
+top_l, top_spacer, top_r = st.columns([1.4, 4.2, 1.4])
 with top_l:
-    if st.button("🔐 " + ("حسابي" if current_user().get("logged_in") else "تسجيل الدخول"), key="btn_top_login"):
+    if st.button("🔐 " + ("حسابي" if current_user().get("logged_in") else "تسجيل الدخول"), key="btn_top_login", use_container_width=True):
         st.session_state["active_sec"] = "Compte"
         st.rerun()
 with top_r:
@@ -302,26 +303,28 @@ with top_r:
     read_ids = {int(r["note_id"]) for r in read_n}
     unread_cnt = sum(1 for r in all_n if int(r["id"]) not in read_ids)
     notif_lbl = f"🔔 Notifications ({unread_cnt})" if unread_cnt > 0 else "🔔 Notifications"
-    if st.button(notif_lbl, key="btn_top_notif"):
+    if st.button(notif_lbl, key="btn_top_notif", use_container_width=True):
         st.session_state["active_sec"] = "Notifications"
         st.rerun()
 
-# شريط الأقسام مع Réviser بين Résumés و Vidéos + زر البحث
-nav_cols = st.columns([1.1, 1.1, 1.2, 1.2, 1.1, 1.1, 1.0])
+# شريط الأقسام من اليسار إلى اليمين: بحث -> Planning -> Cours -> Résumés -> Réviser -> Vidéos -> Notes
+nav_cols = st.columns([1.0, 1.1, 1.1, 1.2, 1.2, 1.1, 1.1])
 nav_specs = [
-    ("📝 Notes", "Notes"),
-    ("🎬 Vidéos", "Vidéos"),
-    ("🃏 Réviser", "Réviser"),
-    ("📄 Résumés", "Résumés"),
-    ("📖 Cours", "Cours"),
-    ("📅 Planning", "Planning"),
     ("🔍 بحث", "Recherche"),
+    ("📅 Planning", "Planning"),
+    ("📖 Cours", "Cours"),
+    ("📄 Résumés", "Résumés"),
+    ("🃏 Réviser", "Réviser"),
+    ("🎬 Vidéos", "Vidéos"),
+    ("📝 Notes", "Notes"),
 ]
 for idx, (lbl, sec_key) in enumerate(nav_specs):
     with nav_cols[idx]:
         is_sel = st.session_state["active_sec"] == sec_key
         if st.button(lbl, key=f"nav_{sec_key}", type="primary" if is_sel else "secondary", use_container_width=True):
             st.session_state["active_sec"] = sec_key
+            if sec_key == "Cours":
+                st.session_state["selected_cours_mod"] = ""
             st.rerun()
 
 active_sec = st.session_state["active_sec"]
@@ -339,41 +342,60 @@ elif active_sec == "Cours":
     st.subheader("📖 Cours, TDs et examens")
     modules = load_modules()
     mod_names = [m["name"] for m in modules]
-    chosen_m = st.selectbox("الموديل", options=mod_names, key="cours_mod_sel")
-    cat = st.radio("التصنيف", options=["cours", "tds", "examens"], horizontal=True, key="cours_cat_rad")
-    up_f = st.file_uploader("رفع ملف (PDF أو صورة)", type=["pdf", "png", "jpg", "jpeg", "webp"], key="cours_up")
-    if st.button("حفظ الملف", type="primary", key="cours_save_btn") and up_f is not None:
-        safe_name = f"{int(datetime.now().timestamp())}_{up_f.name}"
-        fpath = os.path.join(UPLOAD_DIR, safe_name)
-        with open(fpath, "wb") as out:
-            out.write(up_f.getvalue())
-        fkind = "image" if (up_f.type or "").startswith("image/") else "pdf"
-        status_val = "approved" if is_owner() else "pending"
-        c_ins = get_conn()
-        try:
-            c_ins.execute(
-                """
-                INSERT INTO cours_files (module_name, category, file_name, file_kind, file_path, status, submitted_by, created_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?);
-                """,
-                (chosen_m, cat, up_f.name, fkind, fpath, status_val, submitter_label(), now_str()),
-            )
-            c_ins.commit()
-        finally:
-            c_ins.close()
-        st.success("تم الحفظ." if is_owner() else "تم الإرسال للموافقة ولن يظهر للجميع حتى يقبله الملك.")
-        st.rerun()
+    chosen_m = st.session_state.get("selected_cours_mod", "")
 
-    c_show = get_conn()
-    try:
-        rows = c_show.execute(
-            "SELECT * FROM cours_files WHERE module_name = ? AND category = ? AND status = 'approved' ORDER BY id DESC;",
-            (chosen_m, cat),
-        ).fetchall()
-    finally:
-        c_show.close()
-    for r in rows:
-        st.markdown(f"- 📄 **{r['file_name']}**")
+    # عرض الموديلات أولاً؛ وعند الضغط على موديل تظهر صفحته وتفاصيله
+    st.markdown("**اختر الموديل:**")
+    grid_cols = st.columns(3)
+    for idx, m_name in enumerate(mod_names):
+        with grid_cols[idx % 3]:
+            is_picked = chosen_m == m_name
+            if st.button(
+                f"📘 {m_name}",
+                key=f"cours_card_{idx}",
+                type="primary" if is_picked else "secondary",
+                use_container_width=True,
+            ):
+                st.session_state["selected_cours_mod"] = "" if is_picked else m_name
+                st.rerun()
+
+    if chosen_m:
+        st.divider()
+        st.markdown(f"### 📘 {chosen_m}")
+        cat = st.radio("التصنيف", options=["cours", "tds", "examens"], horizontal=True, key="cours_cat_rad")
+        up_f = st.file_uploader("رفع ملف (PDF أو صورة)", type=["pdf", "png", "jpg", "jpeg", "webp"], key="cours_up")
+        if st.button("حفظ الملف", type="primary", key="cours_save_btn") and up_f is not None:
+            safe_name = f"{int(datetime.now().timestamp())}_{up_f.name}"
+            fpath = os.path.join(UPLOAD_DIR, safe_name)
+            with open(fpath, "wb") as out:
+                out.write(up_f.getvalue())
+            fkind = "image" if (up_f.type or "").startswith("image/") else "pdf"
+            status_val = "approved" if is_owner() else "pending"
+            c_ins = get_conn()
+            try:
+                c_ins.execute(
+                    """
+                    INSERT INTO cours_files (module_name, category, file_name, file_kind, file_path, status, submitted_by, created_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?);
+                    """,
+                    (chosen_m, cat, up_f.name, fkind, fpath, status_val, submitter_label(), now_str()),
+                )
+                c_ins.commit()
+            finally:
+                c_ins.close()
+            st.success("تم الحفظ." if is_owner() else "تم الإرسال للموافقة ولن يظهر للجميع حتى يقبله الملك.")
+            st.rerun()
+
+        c_show = get_conn()
+        try:
+            rows = c_show.execute(
+                "SELECT * FROM cours_files WHERE module_name = ? AND category = ? AND status = 'approved' ORDER BY id DESC;",
+                (chosen_m, cat),
+            ).fetchall()
+        finally:
+            c_show.close()
+        for r in rows:
+            st.markdown(f"- 📄 **{r['file_name']}**")
 
 elif active_sec == "Résumés":
     st.subheader("📄 Résumés")
