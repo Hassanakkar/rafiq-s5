@@ -273,9 +273,74 @@ def load_modules() -> list[dict]:
         conn.close()
 
 
+def compute_pace_metrics(modules: list[dict]) -> dict:
+    sum_rythme = round_half(sum(float(m.get("rythme", 1.5)) for m in modules))
+    total_hours = round_half(sum(float(m.get("total_hours", 15.0)) for m in modules))
+    horizon = max([int(m.get("target_days", 20)) for m in modules] or [20])
+    avg = total_hours / max(1, horizon)
+    min_daily = max(1.0, round_half(avg))
+    max_daily = max(min_daily + 0.5, round_half(max(avg * 1.25, sum_rythme * 0.6)))
+    return {
+        "sum_rythme": sum_rythme,
+        "total_hours": total_hours,
+        "horizon": horizon,
+        "min_daily": min_daily,
+        "max_daily": max_daily,
+    }
+
+
+def build_daily_schedule(modules: list[dict]) -> list[dict]:
+    pace = compute_pace_metrics(modules)
+    budget = round_half((pace["min_daily"] + pace["max_daily"]) / 2.0)
+    rem = {m["code"]: round_half(float(m.get("total_hours", 15.0))) for m in modules}
+    days_out = []
+    base_dt = datetime.now()
+    for d in range(pace["horizon"]):
+        dt = base_dt + timedelta(days=d)
+        date_str = dt.strftime("%d/%m")
+        candidates = []
+        for m in modules:
+            code = m["code"]
+            r = rem.get(code, 0.0)
+            if r <= 0:
+                continue
+            days_left = max(1, int(m.get("target_days", 20)) - d)
+            urgency = r / days_left
+            candidates.append((urgency, m))
+        candidates.sort(key=lambda x: x[0], reverse=True)
+        chosen = [x[1] for x in candidates[:4]]
+        items = []
+        tot_h = 0.0
+        for m in chosen:
+            code = m["code"]
+            alloc = min(rem[code], max(0.5, round_half(budget / max(1, len(chosen)))))
+            if alloc <= 0:
+                continue
+            rem[code] = round_half(rem[code] - alloc)
+            tot_h = round_half(tot_h + alloc)
+            items.append({"code": code, "name": m["name"], "short": m["short_name"], "hours": alloc})
+        days_out.append({"day_num": d + 1, "date_str": date_str, "items": items, "total_h": tot_h})
+    return days_out
+
+
 # ==============================================================================
 # الهيدر العلوي وشريط التنقل (لا يظهر محتوى أي قسم حتى يضغط المستخدم عليه)
 # ==============================================================================
+st.markdown(
+    """
+    <style>
+      .rafiq-card {
+        border: 1px solid rgba(148, 163, 184, 0.28);
+        border-radius: 16px;
+        padding: 14px 16px;
+        margin-bottom: 10px;
+        background: rgba(248, 250, 252, 0.75);
+      }
+    </style>
+    """,
+    unsafe_allow_html=True,
+)
+
 st.session_state.setdefault("active_sec", "none")
 st.session_state.setdefault("selected_cours_mod", "")
 
@@ -335,16 +400,54 @@ if active_sec == "none":
 elif active_sec == "Planning":
     st.subheader("📅 Planning")
     modules = load_modules()
+    pace = compute_pace_metrics(modules)
+    schedule = build_daily_schedule(modules)
+    today_plan = schedule[0] if schedule else {"items": [], "total_h": 0.0}
+
+    m1, m2, m3, m4 = st.columns(4)
+    m1.metric("مجموع الساعات", fmt_hours(pace["total_hours"]))
+    m2.metric("Somme des rythmes", fmt_hours(pace["sum_rythme"]))
+    m3.metric("الحد الأدنى اليومي", fmt_hours(pace["min_daily"]))
+    m4.metric("الحد الأقصى اليومي", fmt_hours(pace["max_daily"]))
+
+    with st.expander(f"✅ À faire aujourd'hui ({fmt_hours(today_plan['total_h'])})", expanded=False):
+        st.session_state.setdefault("done_today_codes", [])
+        done_set = set(st.session_state["done_today_codes"])
+        for it in today_plan["items"]:
+            checked = st.checkbox(
+                f"{it['name']} — {fmt_hours(it['hours'])}",
+                value=it["code"] in done_set,
+                key=f"todo_chk_{it['code']}",
+            )
+            if checked:
+                done_set.add(it["code"])
+            else:
+                done_set.discard(it["code"])
+        st.session_state["done_today_codes"] = list(done_set)
+
+    with st.expander("🗓️ Les 7 prochains jours", expanded=False):
+        seven_cols = st.columns(7)
+        for idx, d_item in enumerate(schedule[:7]):
+            with seven_cols[idx]:
+                st.markdown(f"**Jour {d_item['day_num']}** ({d_item['date_str']})")
+                st.caption(f"المجموع: {fmt_hours(d_item['total_h'])}")
+                for it in d_item["items"]:
+                    st.markdown(f"- {it['short']}: **{fmt_hours(it['hours'])}**")
+
     for m in modules:
-        st.markdown(f"- **{m['name']}** · {fmt_hours(m['total_hours'])} · Rythme: {fmt_hours(m['rythme'])}/j")
+        st.markdown(
+            f"<div class='rafiq-card'><b>{m['name']}</b> · {fmt_hours(m['total_hours'])} · Rythme: {fmt_hours(m['rythme'])}/j</div>",
+            unsafe_allow_html=True,
+        )
 
 elif active_sec == "Cours":
     st.subheader("📖 Cours, TDs et examens")
     modules = load_modules()
     mod_names = [m["name"] for m in modules]
     chosen_m = st.session_state.get("selected_cours_mod", "")
+    acc_k = account_key()
 
-    # عرض الموديلات أولاً؛ وعند الضغط على موديل تظهر صفحته وتفاصيله
+    # عرض الموديلات أولاً؛ وعند الضغط على موديل تظهر صفحته وتفاصيله (ملفات + Réviser + Résumés + Vidéos + الإضافة)
     st.markdown("**اختر الموديل:**")
     grid_cols = st.columns(3)
     for idx, m_name in enumerate(mod_names):
@@ -392,10 +495,119 @@ elif active_sec == "Cours":
                 "SELECT * FROM cours_files WHERE module_name = ? AND category = ? AND status = 'approved' ORDER BY id DESC;",
                 (chosen_m, cat),
             ).fetchall()
+            m_cards = c_show.execute(
+                """
+                SELECT * FROM revision_cards
+                WHERE module_name = ? AND (is_public = 1 OR owner_account_key = ?)
+                ORDER BY id DESC;
+                """,
+                (chosen_m, acc_k),
+            ).fetchall()
+            m_res = c_show.execute(
+                "SELECT * FROM resume_files WHERE module_name = ? AND status = 'approved' ORDER BY id DESC;",
+                (chosen_m,),
+            ).fetchall()
+            m_vids = c_show.execute(
+                "SELECT * FROM module_videos WHERE module_name = ? AND status = 'approved' ORDER BY id DESC;",
+                (chosen_m,),
+            ).fetchall()
         finally:
             c_show.close()
+
         for r in rows:
             st.markdown(f"- 📄 **{r['file_name']}**")
+
+        st.divider()
+        st.markdown(f"#### 🃏 بطاقات Réviser · {chosen_m}")
+        for mc in m_cards:
+            scope_txt = "للجميع" if int(mc["is_public"]) == 1 else "في حسابك فقط"
+            with st.expander(f"❓ {mc['question_text']} ({scope_txt})", expanded=False):
+                st.write(mc["answer_text"])
+                if mc["front_image_b64"]:
+                    st.image(base64.b64decode(mc["front_image_b64"]), width=260)
+                if mc["back_image_b64"]:
+                    st.image(base64.b64decode(mc["back_image_b64"]), width=260)
+
+        with st.expander("➕ إضافة بطاقة Réviser لهذا الموديل (كتابة أو صورة)", expanded=False):
+            with st.form(f"mod_add_rc_{chosen_m}", clear_on_submit=True):
+                mq = st.text_input("السؤال")
+                ma = st.text_area("الإجابة", height=70)
+                mf_img = st.file_uploader("صورة السؤال (اختياري)", type=["png", "jpg", "jpeg", "webp"], key=f"m_fq_{chosen_m}")
+                mb_img = st.file_uploader("صورة الإجابة (اختياري)", type=["png", "jpg", "jpeg", "webp"], key=f"m_bq_{chosen_m}")
+                if st.form_submit_button("حفظ البطاقة", type="primary"):
+                    f_b64 = base64.b64encode(mf_img.getvalue()).decode("utf-8") if mf_img else ""
+                    b_b64 = base64.b64encode(mb_img.getvalue()).decode("utf-8") if mb_img else ""
+                    q_final = mq.strip() or ("سؤال بالصورة" if f_b64 else "")
+                    a_final = ma.strip() or ("إجابة بالصورة" if b_b64 else "")
+                    if q_final and a_final:
+                        own_f = is_owner()
+                        c_mc = get_conn()
+                        try:
+                            c_mc.execute(
+                                """
+                                INSERT INTO revision_cards (
+                                    module_name, question_text, answer_text,
+                                    front_image_b64, back_image_b64,
+                                    owner_account_key, is_public, status, submitted_by, created_at
+                                )
+                                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+                                """,
+                                (
+                                    chosen_m, q_final, a_final, f_b64, b_b64,
+                                    acc_k, 1 if own_f else 0, "approved" if own_f else "pending",
+                                    submitter_label(), now_str(),
+                                ),
+                            )
+                            c_mc.commit()
+                        finally:
+                            c_mc.close()
+                        st.success("تمت الإضافة." if own_f else "أضيفت في حسابك وبانتظار قرار الملك للجميع.")
+                        st.rerun()
+
+        st.markdown(f"#### 📄 Résumés · {chosen_m}")
+        for mr in m_res:
+            st.markdown(f"- 📑 **{mr['title']}** ({mr['file_name']})")
+        with st.expander("➕ إضافة Résumé لهذا الموديل", expanded=False):
+            m_rt = st.text_input("عنوان الملخص", key=f"m_rt_{chosen_m}")
+            m_rf = st.file_uploader("ملف الملخص", type=["pdf", "png", "jpg", "jpeg", "webp"], key=f"m_rf_{chosen_m}")
+            if st.button("حفظ الملخص", key=f"m_rb_{chosen_m}") and m_rt.strip() and m_rf is not None:
+                sname = f"res_{int(datetime.now().timestamp())}_{m_rf.name}"
+                spath = os.path.join(UPLOAD_DIR, sname)
+                with open(spath, "wb") as out:
+                    out.write(m_rf.getvalue())
+                skind = "image" if (m_rf.type or "").startswith("image/") else "pdf"
+                sstat = "approved" if is_owner() else "pending"
+                c_mr = get_conn()
+                try:
+                    c_mr.execute(
+                        "INSERT INTO resume_files (module_name, title, file_name, file_kind, file_path, status, submitted_by, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?);",
+                        (chosen_m, m_rt.strip(), m_rf.name, skind, spath, sstat, submitter_label(), now_str()),
+                    )
+                    c_mr.commit()
+                finally:
+                    c_mr.close()
+                st.success("تم الحفظ." if is_owner() else "تم الإرسال للموافقة.")
+                st.rerun()
+
+        st.markdown(f"#### 🎬 Vidéos · {chosen_m}")
+        for mv in m_vids:
+            st.markdown(f"- ▶️ [{mv['title']}]({mv['url']})")
+        with st.expander("➕ إضافة Vidéo لهذا الموديل", expanded=False):
+            m_vt = st.text_input("عنوان الفيديو", key=f"m_vt_{chosen_m}")
+            m_vu = st.text_input("رابط الفيديو", key=f"m_vu_{chosen_m}")
+            if st.button("إضافة الفيديو", key=f"m_vb_{chosen_m}") and m_vt.strip() and m_vu.strip():
+                vstat = "approved" if is_owner() else "pending"
+                c_mv = get_conn()
+                try:
+                    c_mv.execute(
+                        "INSERT INTO module_videos (module_name, title, url, status, submitted_by, created_at) VALUES (?, ?, ?, ?, ?, ?);",
+                        (chosen_m, m_vt.strip(), m_vu.strip(), vstat, submitter_label(), now_str()),
+                    )
+                    c_mv.commit()
+                finally:
+                    c_mv.close()
+                st.success("تمت الإضافة." if is_owner() else "تم الإرسال للموافقة.")
+                st.rerun()
 
 elif active_sec == "Résumés":
     st.subheader("📄 Résumés")
@@ -452,24 +664,59 @@ elif active_sec == "Vidéos":
 
 elif active_sec == "Notes":
     st.subheader("📝 Notes & Annonces")
+    # 1. نموذج الإضافة أولاً (كتابة + PDF + صور)
     n_title = st.text_input("عنوان الإعلان", key="note_title_inp")
     n_body = st.text_area("نص الإعلان", key="note_body_inp")
+    n_file = st.file_uploader("إرفاق ملف (PDF أو صورة)", type=["pdf", "png", "jpg", "jpeg", "webp"], key="note_file_up")
     if st.button("نشر الإعلان", type="primary", key="note_save_btn") and n_title.strip():
+        f_name, f_kind, f_path = "", "", ""
+        if n_file is not None:
+            f_name = n_file.name
+            f_kind = "image" if (n_file.type or "").startswith("image/") else "pdf"
+            safe_nf = f"note_{int(datetime.now().timestamp())}_{n_file.name}"
+            f_path = os.path.join(UPLOAD_DIR, safe_nf)
+            with open(f_path, "wb") as out:
+                out.write(n_file.getvalue())
         status_val = "approved" if is_owner() else "pending"
         c_nt = get_conn()
         try:
             c_nt.execute(
                 """
-                INSERT INTO notes_announcements (title, category, body, status, submitted_by, created_at)
-                VALUES (?, 'Annonce Université', ?, ?, ?, ?);
+                INSERT INTO notes_announcements (title, category, body, file_name, file_kind, file_path, status, submitted_by, created_at)
+                VALUES (?, 'Annonce Université', ?, ?, ?, ?, ?, ?, ?);
                 """,
-                (n_title.strip(), n_body.strip(), status_val, submitter_label(), now_str()),
+                (n_title.strip(), n_body.strip(), f_name, f_kind, f_path, status_val, submitter_label(), now_str()),
             )
             c_nt.commit()
         finally:
             c_nt.close()
         st.success("تم النشر." if is_owner() else "تم الإرسال للموافقة.")
         st.rerun()
+
+    # 2. النوتس والإشعارات أسفل الإضافة
+    st.divider()
+    st.markdown("### 📌 النوتس والإشعارات المنشورة")
+    c_nlist = get_conn()
+    try:
+        notes_rows = c_nlist.execute(
+            "SELECT * FROM notes_announcements WHERE status = 'approved' ORDER BY id DESC;"
+        ).fetchall()
+    finally:
+        c_nlist.close()
+
+    if not notes_rows:
+        st.caption("لا توجد إعلانات أو نوتس منشورة بعد.")
+    for nr in notes_rows:
+        st.markdown(
+            f"<div class='rafiq-card'><b>🆕 {nr['title']}</b> <span style='opacity:0.7;'>({nr['created_at']})</span><br/>{nr['body'] or ''}</div>",
+            unsafe_allow_html=True,
+        )
+        if nr["file_path"] and os.path.isfile(nr["file_path"]):
+            if nr["file_kind"] == "image":
+                st.image(nr["file_path"], width=320)
+            else:
+                with open(nr["file_path"], "rb") as pdf_f:
+                    st.download_button(f"📥 تحميل {nr['file_name']}", data=pdf_f.read(), file_name=nr["file_name"], key=f"dl_note_{nr['id']}")
 
 elif active_sec == "Notifications":
     st.subheader("🔔 Notifications")
